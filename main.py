@@ -1842,26 +1842,6 @@ WORD_LINE_RATIO = {
 # tall as in Word, and fixing its height changes how Word wraps it around floating tables.
 # (Empty lines that anchor floating pictures still differ in LibreOffice and keep the fix.)
 SERVER_EXACT_FONTS = {"tahoma", "times new roman", "arial", "calibri", "calibri light", "cambria"}
-# Part of the line height below the baseline (Windows descent / units per em).
-WORD_DESCENT_RATIO = {
-    "tahoma": 423 / 2048,
-    "times new roman": 443 / 2048,
-    "arial": 434 / 2048,
-    "calibri": 512 / 2048,
-}
-
-
-def _inline_picture_line_height(paragraph, resolver, fonts):
-    """Word's height of a one-line paragraph holding inline pictures: tallest picture + descent."""
-    heights = [int(extent.get("cy", "0")) / EMU_PER_PT for extent in paragraph.iter(f"{{{WP_NS}}}inline")
-               for extent in extent.iterchildren(f"{{{WP_NS}}}extent")]
-    descents = [WORD_DESCENT_RATIO.get(font.lower()) for font, _, _ in fonts]
-    ratios = [WORD_LINE_RATIO.get(font.lower()) for font, _, _ in fonts]
-    if not heights or any(value is None for value in descents + ratios):
-        return None
-    picture = max(heights) + max(d * size for d, (_, size, _) in zip(descents, fonts))
-    text = max(r * size for r, (_, size, _) in zip(ratios, fonts))
-    return max(picture, text)
 
 
 def _fix_line_heights(paragraph, resolver):
@@ -1884,17 +1864,8 @@ def _fix_line_heights(paragraph, resolver):
     if any(br.get(qn("w:type")) in ("page", "column") for br in paragraph.iter(qn("w:br"))):
         return
     if paragraph.find(f".//{{{WP_NS}}}inline") is not None:
-        # Logo / icon lines: LibreOffice adds ~2pt more below a picture than Word does.
-        if line != 240 or paragraph.find(f".//{qn('w:br')}") is not None:
-            return
-        text_runs = [run for run in paragraph.iterchildren(qn("w:r")) if run.find(qn("w:t")) is not None]
-        fonts = [resolver.run_props(paragraph, run.find(qn("w:rPr"))) for run in text_runs]
-        fonts.append(resolver.run_props(paragraph, p_pr.find(qn("w:rPr"))))
-        if _paragraph_text(paragraph).strip():
-            return  # text beside the picture could wrap onto a second line
-        height = _inline_picture_line_height(paragraph, resolver, fonts)
-        if height is not None:
-            _set_spacing(paragraph, line=int(round(height * 20)), lineRule="exact")
+        # Logo / icon lines keep their natural height: a fixed line height cuts off the top of a
+        # picture in both Word and LibreOffice.
         return
     if paragraph.find(f".//{qn('w:framePr')}") is not None or paragraph.find(f".//{qn('w:fldChar')}") is not None:
         return
