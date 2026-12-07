@@ -16,7 +16,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docxtpl import DocxTemplate
 
-from layout_fit import fit_report_boxes
+from layout_fit import StyleResolver, fit_report_boxes
 from layout_fit import font_available as layout_fit_font_available
 from pdf_convert import ConversionUnavailable, available_engine, docx_to_pdf
 from dotenv import load_dotenv
@@ -1443,6 +1443,62 @@ def render_urgent_care_box(document, points):
     return groups
 
 
+CELL_GAP_INSIDE_EIGHTHS = 14  # 1.75pt white line between cells (Word's 2 x 0.9pt cell spacing)
+CELL_GAP_OUTSIDE_EIGHTHS = 7  # 0.9pt around the table
+
+
+def replace_cell_spacing_with_borders(document):
+    """Draw the medicines table's white gaps as white borders instead of "cell spacing".
+
+    LibreOffice ignores cell spacing: the white lines disappear and text runs into the next
+    column. White borders of the same width look the same in Word and in LibreOffice.
+    """
+    table = _find_medication_table(document)
+    if table is None:
+        return
+    tbl_pr = table.find(qn("w:tblPr"))
+    if tbl_pr is None or tbl_pr.find(qn("w:tblCellSpacing")) is None:
+        return
+    for spacing in list(table.iter(qn("w:tblCellSpacing"))):
+        spacing.getparent().remove(spacing)
+
+    borders = OxmlElement("w:tblBorders")
+    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        border = OxmlElement(f"w:{side}")
+        border.set(qn("w:val"), "single")
+        size = CELL_GAP_INSIDE_EIGHTHS if side.startswith("inside") else CELL_GAP_OUTSIDE_EIGHTHS
+        border.set(qn("w:sz"), str(size))
+        border.set(qn("w:space"), "0")
+        border.set(qn("w:color"), "FFFFFF")
+        borders.append(border)
+    # Schema order: ... tblW, jc, tblCellSpacing, tblInd, tblBorders, shd, tblLayout, tblCellMar, tblLook
+    anchor = None
+    for tag in ("w:tblInd", "w:jc", "w:tblW", "w:tblpPr", "w:tblStyle"):
+        anchor = tbl_pr.find(qn(tag))
+        if anchor is not None:
+            break
+    if anchor is not None:
+        anchor.addnext(borders)
+    else:
+        tbl_pr.insert(0, borders)
+
+    # The cell widths left out the cell spacing; without it Word would draw the table narrower
+    # than before. Give every cell its full column width from the grid (what LibreOffice uses).
+    grid = [column.get(qn("w:w")) for column in table.iter(qn("w:gridCol"))]
+    for row in table.iterchildren(qn("w:tr")):
+        cells = row.findall(qn("w:tc"))
+        if len(cells) != len(grid) or any(cell.find(f"{qn('w:tcPr')}/{qn('w:gridSpan')}") is not None for cell in cells):
+            continue
+        for cell, width in zip(cells, grid):
+            tc_w = cell.find(f"{qn('w:tcPr')}/{qn('w:tcW')}")
+            if tc_w is not None and width and tc_w.get(qn("w:type")) == "dxa":
+                tc_w.set(qn("w:w"), width)
+
+    # Cell-level "no border" overrides would hide the white lines.
+    for cell_borders in list(table.iter(qn("w:tcBorders"))):
+        cell_borders.getparent().remove(cell_borders)
+
+
 def left_align_medication_times(document):
     """The template right-aligns the "time of the medicine" cells; align them like the others."""
     table = _find_medication_table(document)
@@ -1549,6 +1605,7 @@ def normalize_layout_for_all_renderers(document):
     _fix_consultant_line_breaks(body)
     _fix_signature_line_breaks(body)
     _relax_two_column_header(body)
+    _match_header_line_heights(document, body)
     _complete_underlines(document)
 
     for paragraph in body.iterchildren(qn("w:p")):
@@ -1717,8 +1774,8 @@ def _complete_underlines(document):
                 u.set(qn("w:val"), inherited or "single")
 
 
-def _relax_two_column_header(body):
-    """Right-hand patient details column: no positive right indents (they make lines wrap)."""
+def _two_column_header_paragraphs(body):
+    """Body paragraphs of the page-1 patient details header (the first two-column section)."""
     children = list(body)
     for index, element in enumerate(children):
         sect = element.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") if element.tag == qn("w:p") else None
@@ -1732,13 +1789,230 @@ def _relax_two_column_header(body):
             if prev.tag == qn("w:p") and prev.find(f"{qn('w:pPr')}/{qn('w:sectPr')}") is not None:
                 break
             start -= 1
-        for paragraph in children[start:index + 1]:
-            if paragraph.tag != qn("w:p"):
+        return [paragraph for paragraph in children[start:index + 1] if paragraph.tag == qn("w:p")]
+    return []
+
+
+def _relax_two_column_header(body):
+    """Right-hand patient details column: no positive right indents (they make lines wrap)."""
+    for paragraph in _two_column_header_paragraphs(body):
+        ind = paragraph.find(f"{qn('w:pPr')}/{qn('w:ind')}")
+        if ind is not None and int(ind.get(qn("w:right"), "0") or 0) > 0:
+            ind.set(qn("w:right"), "0")
+
+
+CONSULTANT_LINE_TWIPS = 310  # 15.5pt: Word's own spacing of the consultant names, within ~2pt
+
+
+def _set_spacing(paragraph, **values):
+    p_pr = paragraph.find(qn("w:pPr"))
+    if p_pr is None:
+        p_pr = OxmlElement("w:pPr")
+        paragraph.insert(0, p_pr)
+    spacing = p_pr.find(qn("w:spacing"))
+    if spacing is None:
+        spacing = OxmlElement("w:spacing")
+        # Schema order: pStyle, keepNext, keepLines, pageBreakBefore, ..., spacing, ind, ..., rPr
+        following = next(
+            (p_pr.find(qn(tag)) for tag in ("w:ind", "w:contextualSpacing", "w:jc", "w:rPr") if p_pr.find(qn(tag)) is not None),
+            None,
+        )
+        if following is not None:
+            following.addprevious(spacing)
+        else:
+            p_pr.append(spacing)
+    for key, value in values.items():
+        spacing.set(qn(f"w:{key}"), str(value))
+
+
+# Height of one line as a multiple of the font size, as Word computes it (hhea ascent + descent +
+# line gap of the Windows fonts). The server's look-alike fonts or fallbacks can differ.
+WORD_LINE_RATIO = {
+    "tahoma": 1.2070,
+    "times new roman": 1.1499,
+    "arial": 1.1499,
+    "lucida sans unicode": 1.5366,
+    "consolas": 1.1709,
+    "calibri": 1.2207,
+    "calibri light": 1.2207,
+    "cambria": 1.1724,
+}
+# Fonts the server has with exactly Word's line height (Wine Tahoma with corrected metrics,
+# Liberation for Times/Arial, Carlito, Caladea). An empty line in one of these is already as
+# tall as in Word, and fixing its height changes how Word wraps it around floating tables.
+# (Empty lines that anchor floating pictures still differ in LibreOffice and keep the fix.)
+SERVER_EXACT_FONTS = {"tahoma", "times new roman", "arial", "calibri", "calibri light", "cambria"}
+# Part of the line height below the baseline (Windows descent / units per em).
+WORD_DESCENT_RATIO = {
+    "tahoma": 423 / 2048,
+    "times new roman": 443 / 2048,
+    "arial": 434 / 2048,
+    "calibri": 512 / 2048,
+}
+
+
+def _inline_picture_line_height(paragraph, resolver, fonts):
+    """Word's height of a one-line paragraph holding inline pictures: tallest picture + descent."""
+    heights = [int(extent.get("cy", "0")) / EMU_PER_PT for extent in paragraph.iter(f"{{{WP_NS}}}inline")
+               for extent in extent.iterchildren(f"{{{WP_NS}}}extent")]
+    descents = [WORD_DESCENT_RATIO.get(font.lower()) for font, _, _ in fonts]
+    ratios = [WORD_LINE_RATIO.get(font.lower()) for font, _, _ in fonts]
+    if not heights or any(value is None for value in descents + ratios):
+        return None
+    picture = max(heights) + max(d * size for d, (_, size, _) in zip(descents, fonts))
+    text = max(r * size for r, (_, size, _) in zip(ratios, fonts))
+    return max(picture, text)
+
+
+def _fix_line_heights(paragraph, resolver):
+    """Give lines whose height LibreOffice computes differently Word's height as a fixed value.
+
+    * Multiplied line spacing (e.g. 1.15, 1.67): Word puts the extra space above the text,
+      LibreOffice below it, so everything positioned from such lines (header details, the
+      Medicines banner and table) came out several points lower.
+    * Empty spacer lines: their height comes from the font of the paragraph mark, and the server
+      may not have that font (Lucida Sans Unicode) or has a look-alike with another line height.
+      The many spacer lines above the signature added up to an 11pt difference.
+    A fixed height of the same size is laid out identically by both; in Word nothing moves.
+    """
+    p_pr = paragraph.find(qn("w:pPr"))
+    spacing = p_pr.find(qn("w:spacing")) if p_pr is not None else None
+    rule = spacing.get(qn("w:lineRule"), "auto") if spacing is not None else "auto"
+    line = int(spacing.get(qn("w:line"))) if spacing is not None and spacing.get(qn("w:line")) else 240
+    if rule != "auto" or p_pr is None:
+        return
+    if any(br.get(qn("w:type")) in ("page", "column") for br in paragraph.iter(qn("w:br"))):
+        return
+    if paragraph.find(f".//{{{WP_NS}}}inline") is not None:
+        # Logo / icon lines: LibreOffice adds ~2pt more below a picture than Word does.
+        if line != 240 or paragraph.find(f".//{qn('w:br')}") is not None:
+            return
+        text_runs = [run for run in paragraph.iterchildren(qn("w:r")) if run.find(qn("w:t")) is not None]
+        fonts = [resolver.run_props(paragraph, run.find(qn("w:rPr"))) for run in text_runs]
+        fonts.append(resolver.run_props(paragraph, p_pr.find(qn("w:rPr"))))
+        if _paragraph_text(paragraph).strip():
+            return  # text beside the picture could wrap onto a second line
+        height = _inline_picture_line_height(paragraph, resolver, fonts)
+        if height is not None:
+            _set_spacing(paragraph, line=int(round(height * 20)), lineRule="exact")
+        return
+    if paragraph.find(f".//{qn('w:framePr')}") is not None or paragraph.find(f".//{qn('w:fldChar')}") is not None:
+        return
+    runs = [
+        run for run in paragraph.iterchildren(qn("w:r"))
+        if "".join(t.text or "" for t in run.iterchildren(qn("w:t"))).strip()
+    ]
+    if runs:
+        if line == 240:
+            return  # single-spaced text: the look-alike fonts already give Word's height
+        fonts = [resolver.run_props(paragraph, run.find(qn("w:rPr"))) for run in runs]
+    else:
+        if any(t.text for t in paragraph.iter(qn("w:t"))) and paragraph.find(f".//{qn('w:txbxContent')}") is None:
+            return  # only spaces: keep as is
+        fonts = [resolver.run_props(paragraph, p_pr.find(qn("w:rPr")))]
+        holds_shapes = paragraph.find(f".//{{{WP_NS}}}anchor") is not None or paragraph.find(f".//{qn('w:pict')}") is not None
+        if fonts[0][0].lower() in SERVER_EXACT_FONTS and not holds_shapes:
+            return
+    ratios = [WORD_LINE_RATIO.get(font.lower()) for font, _, _ in fonts]
+    if any(ratio is None for ratio in ratios):
+        return
+    height = max(ratio * size for ratio, (_, size, _) in zip(ratios, fonts))
+    _set_spacing(paragraph, line=int(round(line / 240 * height * 20)), lineRule="exact")
+
+
+def _split_leading_column_break(paragraph, resolver):
+    """A line that starts with a column break and has space before (the signature's doctor name).
+
+    Word keeps that space above the text at the top of the next column; LibreOffice drops it, so
+    the doctor's name and everything after it sat 6-8pt higher. The break moves to a line of its
+    own whose fixed height is that space; both programs lay that out the same way.
+    """
+    before = resolver.paragraph_props(paragraph).get("before")
+    if not before or int(before) <= 0:
+        return
+    for run in paragraph.iterchildren(qn("w:r")):
+        breaks = [child for child in run if child.tag == qn("w:br") and child.get(qn("w:type")) == "column"]
+        content = [child for child in run if child.tag != qn("w:rPr")]
+        if not breaks:
+            if any(child.tag == qn("w:t") and (child.text or "").strip() for child in content):
+                return  # text comes before any column break
+            continue
+        if content[0] is not breaks[0]:
+            return
+        column_break = breaks[0]
+        run.remove(column_break)
+        if not [child for child in run if child.tag != qn("w:rPr")]:
+            paragraph.remove(run)
+        holder = OxmlElement("w:p")
+        holder.append(deepcopy(paragraph.find(qn("w:pPr"))))
+        for sect in holder.iter(qn("w:sectPr")):
+            sect.getparent().remove(sect)
+        break_run = OxmlElement("w:r")
+        break_run.append(column_break)
+        holder.append(break_run)
+        _set_spacing(holder, before=0, after=0, line=int(before), lineRule="exact")
+        _set_spacing(paragraph, before=0)
+        paragraph.addprevious(holder)
+        return
+
+
+def _match_header_line_heights(document, body):
+    """Page-1 header: line positions that Word and LibreOffice compute the same way.
+
+    * The title's "space before" opens the two-column header section. Word applies it to the left
+      column only; LibreOffice moves both columns down, so the right-hand details sat 8pt below
+      their icons. The space becomes an empty line of that height above the title instead.
+    * Lines with multiplied spacing (e.g. 1.15) place their text differently inside the line; they
+      get the same height as a fixed value.
+    * Consultant names (raised text) get a fixed line height; LibreOffice made each line ~1pt taller.
+    """
+    paragraphs = _two_column_header_paragraphs(body)
+    resolver = StyleResolver(document)
+    if paragraphs:
+        first = paragraphs[0]
+        before = resolver.paragraph_props(first).get("before")
+        if before and int(before) > 0 and _paragraph_text(first).strip():
+            _set_spacing(first, before=0)
+            spacer = OxmlElement("w:p")
+            spacer_ppr = OxmlElement("w:pPr")
+            spacing = OxmlElement("w:spacing")
+            for key, value in (("before", "0"), ("after", "0"), ("line", str(max(20, int(before)))), ("lineRule", "exact")):
+                spacing.set(qn(f"w:{key}"), value)
+            spacer_ppr.append(spacing)
+            spacer_rpr = OxmlElement("w:rPr")
+            size = OxmlElement("w:sz")
+            size.set(qn("w:val"), "2")
+            spacer_rpr.append(size)
+            spacer_ppr.append(spacer_rpr)
+            spacer.append(spacer_ppr)
+            first.addprevious(spacer)
+
+    for paragraph in list(body.iterchildren(qn("w:p"))):
+        _split_leading_column_break(paragraph, resolver)
+    for paragraph in list(body.iterchildren(qn("w:p"))):
+        _fix_line_heights(paragraph, resolver)
+
+    # Footer text pinned in a frame: with a fixed frame width LibreOffice starts the text ~19pt
+    # left of where Word does; a frame sized to its text is placed identically by both.
+    for frame in body.iter(qn("w:framePr")):
+        if frame.get(qn("w:hAnchor")) == "page" and frame.get(qn("w:x")) is not None:
+            jc = frame.getparent().find(qn("w:jc"))
+            if jc is None or jc.get(qn("w:val")) in ("left", "start"):
+                frame.attrib.pop(qn("w:w"), None)
+
+    for txbx in body.iter(qn("w:txbxContent")):
+        paragraphs = list(txbx.iterchildren(qn("w:p")))
+        if not paragraphs or not _paragraph_text(paragraphs[0]).strip().startswith("Consultants"):
+            continue
+        for paragraph in paragraphs[1:]:
+            spacing = paragraph.find(f"{qn('w:pPr')}/{qn('w:spacing')}")
+            if not _paragraph_text(paragraph).strip().startswith("Dr"):
                 continue
-            ind = paragraph.find(f"{qn('w:pPr')}/{qn('w:ind')}")
-            if ind is not None and int(ind.get(qn("w:right"), "0") or 0) > 0:
-                ind.set(qn("w:right"), "0")
-        break  # only the page-1 patient details header
+            if spacing is not None and spacing.get(qn("w:line")):
+                continue
+            if paragraph.find(f".//{qn('w:br')}") is not None:
+                continue  # several names in one paragraph: keep its natural spacing
+            _set_spacing(paragraph, line=CONSULTANT_LINE_TWIPS, lineRule="exact")
 
 
 def start_notes_on_new_page(document):
@@ -2055,6 +2329,7 @@ def build_report_docx(edited_data, selected_doctor, template_type, posted_templa
     arrange_cross_consultation_box(doc.docx, any(edited_data.get(f"cross{index}") for index in range(1, 5)))
     remove_empty_medication_rows(doc.docx)
     left_align_medication_times(doc.docx)
+    replace_cell_spacing_with_borders(doc.docx)
     render_medication_note(doc.docx, edited_data.get("MedicationNotes", []))
     start_notes_on_new_page(doc.docx)
     remove_trailing_blank_paragraphs(doc.docx)

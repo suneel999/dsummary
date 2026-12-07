@@ -726,6 +726,10 @@ def table_height_pt(table, resolver):
         cell_spacing = tbl_pr.find(qn("w:tblCellSpacing"))
         if cell_spacing is not None:
             spacing_pt = _twips(cell_spacing.get(qn("w:w")))
+        inside_h = tbl_pr.find(f"{qn('w:tblBorders')}/{qn('w:insideH')}")
+        if inside_h is not None and inside_h.get(qn("w:val")) not in (None, "nil", "none"):
+            # A horizontal border between rows takes height like cell spacing does.
+            spacing_pt = max(spacing_pt, int(inside_h.get(qn("w:sz"), "0")) / 8.0)
         cell_mar = tbl_pr.find(qn("w:tblCellMar"))
         if cell_mar is not None:
             for side in ("left", "right", "start", "end"):

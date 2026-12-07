@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -108,6 +109,85 @@ def _convert_with_word(source, target):
             pythoncom.CoUninitialize()
 
 
+# Metric-compatible fonts that Linux font packages install outside the normal font folders.
+# Wine's Tahoma (package fonts-wine) has exactly the widths and line height of Microsoft Tahoma,
+# which the templates use for the patient header, consultant names and section titles.
+EXTRA_FONT_FILES = {
+    "tahoma.ttf": ["/usr/share/wine/fonts/tahoma.ttf", "/usr/lib/wine/fonts/tahoma.ttf"],
+    "tahomabd.ttf": ["/usr/share/wine/fonts/tahomabd.ttf", "/usr/lib/wine/fonts/tahomabd.ttf"],
+}
+_fonts_lock = threading.Lock()
+_fontconfig_file = None
+
+
+def _table_checksum(data):
+    data = data + b"\0" * (-len(data) % 4)
+    return sum(struct.unpack(f">{len(data) // 4}I", data)) & 0xFFFFFFFF
+
+
+def _use_windows_line_metrics(font_bytes):
+    """Clear the OS/2 "use typo metrics" flag so lines get Word's height.
+
+    Wine's Tahoma sets that flag, which makes LibreOffice use the typo line height (1.0 x size)
+    instead of the Windows one Word uses (1.207 x size): every line of Tahoma text was shorter
+    than in Word, and the header icons no longer lined up with their text.
+    """
+    data = bytearray(font_bytes)
+    num_tables = struct.unpack(">H", data[4:6])[0]
+    records = {}
+    for index in range(num_tables):
+        base = 12 + 16 * index
+        tag = bytes(data[base:base + 4]).decode("latin1")
+        records[tag] = (base, *struct.unpack(">III", data[base + 4:base + 16]))
+    if "OS/2" not in records:
+        return bytes(data)
+    record_pos, _, offset, length = records["OS/2"]
+    fs_selection = struct.unpack(">H", data[offset + 62:offset + 64])[0]
+    if not fs_selection & 0x80:
+        return bytes(data)
+    data[offset + 62:offset + 64] = struct.pack(">H", fs_selection & ~0x80)
+    data[record_pos + 4:record_pos + 8] = struct.pack(">I", _table_checksum(bytes(data[offset:offset + length])))
+    if "head" in records:
+        _, _, head_offset, _ = records["head"]
+        data[head_offset + 8:head_offset + 12] = b"\0\0\0\0"
+        adjustment = (0xB1B0AFBA - _table_checksum(bytes(data))) & 0xFFFFFFFF
+        data[head_offset + 8:head_offset + 12] = struct.pack(">I", adjustment)
+    return bytes(data)
+
+
+def _fontconfig_with_extra_fonts():
+    """A fontconfig file that adds the corrected extra fonts to the system fonts (Linux only)."""
+    global _fontconfig_file
+    if os.name == "nt":
+        return None
+    with _fonts_lock:
+        if _fontconfig_file and Path(_fontconfig_file).exists():
+            return _fontconfig_file
+        root = _libreoffice_profile_root() / "fonts"
+        font_dir = root / "files"
+        font_dir.mkdir(parents=True, exist_ok=True)
+        found = False
+        for name, candidates in EXTRA_FONT_FILES.items():
+            source = next((Path(c) for c in candidates if Path(c).exists()), None)
+            if source is None:
+                continue
+            target = font_dir / name
+            if not target.exists():
+                target.write_bytes(_use_windows_line_metrics(source.read_bytes()))
+            found = True
+        if not found:
+            return None
+        config = root / "fonts.conf"
+        config.write_text(
+            '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n<fontconfig>\n'
+            '  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>\n'
+            f"  <dir>{font_dir}</dir>\n  <cachedir>{root / 'cache'}</cachedir>\n</fontconfig>\n",
+            encoding="utf8",
+        )
+        _fontconfig_file = str(config)
+        return _fontconfig_file
+
+
 def _libreoffice_env(workdir):
     """Environment for soffice.
 
@@ -120,10 +200,17 @@ def _libreoffice_env(workdir):
     if os.name != "nt":
         env["PATH"] = os.pathsep.join(current + [p for p in system_paths if p not in current])
         env["HOME"] = str(workdir)
+        fontconfig = _fontconfig_with_extra_fonts()
+        if fontconfig:
+            env["FONTCONFIG_FILE"] = fontconfig
     return env
 
 
 _libreoffice_lock = threading.Lock()
+
+
+def _libreoffice_profile_root():
+    return Path(os.getenv("LIBREOFFICE_PROFILE_DIR") or Path(tempfile.gettempdir(), "dsumarry-libreoffice"))
 
 
 def _libreoffice_profile_dir():
@@ -133,8 +220,7 @@ def _libreoffice_profile_dir():
     temporary files. Each gunicorn worker is its own process with its own profile; threads in a
     worker take turns (a profile can only be used by one LibreOffice at a time).
     """
-    root = Path(os.getenv("LIBREOFFICE_PROFILE_DIR") or Path(tempfile.gettempdir(), "dsumarry-libreoffice"))
-    profile = root / f"profile-{os.getpid()}"
+    profile = _libreoffice_profile_root() / f"profile-{os.getpid()}"
     profile.mkdir(parents=True, exist_ok=True)
     return profile
 
