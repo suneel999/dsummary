@@ -42,6 +42,10 @@ MEDICINES_ABOVE_TABLE_PT = 143
 MEDICINES_SAFETY_PT = 14
 
 MIN_FONT_HALF_POINTS = 14  # never shrink content below 7pt
+# Notes page: free space between the grey Note / urgent-care background and the signature.
+NOTES_PAGE_MAX_GROW_PT = 55
+NOTES_HEADING = "Note & Instructions"
+URGENT_HEADING = "When And How To Obtain"
 SAFETY_FACTOR = 1.04  # estimates are slightly conservative so Word never clips a line
 SAFETY_EXTRA_PT = 3
 GROW_SLACK_PT = 2  # grow a little beyond the estimate so rounding never forces a font shrink
@@ -189,6 +193,19 @@ class StyleResolver:
             if defaults is not None:
                 self.default_rpr = defaults.find(f"{qn('w:rPrDefault')}/{qn('w:rPr')}")
                 self.default_ppr = defaults.find(f"{qn('w:pPrDefault')}/{qn('w:pPr')}")
+        # Numbered paragraphs take their indent from the numbering definition.
+        self.numbering = {}
+        try:
+            numbering_el = document.part.numbering_part.element
+            abstract = {
+                a.get(qn("w:abstractNumId")): a for a in numbering_el.iterchildren(qn("w:abstractNum"))
+            }
+            for num in numbering_el.iterchildren(qn("w:num")):
+                ref = num.find(qn("w:abstractNumId"))
+                if ref is not None and ref.get(qn("w:val")) in abstract:
+                    self.numbering[num.get(qn("w:numId"))] = abstract[ref.get(qn("w:val"))]
+        except Exception:
+            pass
         try:
             for part in document.part.package.iter_parts():
                 if str(part.partname).startswith("/word/theme/"):
@@ -248,12 +265,32 @@ class StyleResolver:
                 bold = rpr.find(qn("w:b")).get(qn("w:val"), "true") not in ("0", "false")
         return font or self.theme_fonts["minor"], size or 10.0, bool(bold)
 
+    def numbering_ppr(self, paragraph):
+        """pPr of the list level a numbered paragraph uses, or None."""
+        ppr = paragraph.find(qn("w:pPr"))
+        num_pr = ppr.find(qn("w:numPr")) if ppr is not None else None
+        if num_pr is None or num_pr.find(qn("w:numId")) is None:
+            return None
+        abstract = self.numbering.get(num_pr.find(qn("w:numId")).get(qn("w:val")))
+        if abstract is None:
+            return None
+        ilvl = num_pr.find(qn("w:ilvl"))
+        level_id = ilvl.get(qn("w:val")) if ilvl is not None else "0"
+        for level in abstract.iterchildren(qn("w:lvl")):
+            if level.get(qn("w:ilvl")) == level_id:
+                return level.find(qn("w:pPr"))
+        return None
+
     def paragraph_props(self, paragraph):
         ppr = paragraph.find(qn("w:pPr"))
         style_id = None
         if ppr is not None and ppr.find(qn("w:pStyle")) is not None:
             style_id = ppr.find(qn("w:pStyle")).get(qn("w:val"))
-        layers = [ppr] + [style.find(qn("w:pPr")) for style in self._style_chain(style_id)] + [self.default_ppr]
+        layers = (
+            [ppr, self.numbering_ppr(paragraph)]
+            + [style.find(qn("w:pPr")) for style in self._style_chain(style_id)]
+            + [self.default_ppr]
+        )
 
         props = {}
         for layer in layers:
@@ -318,6 +355,8 @@ def measure_paragraph_pt(paragraph, width_pt, resolver, size_override=None):
     left = _twips(props.get("left", props.get("start", 0)))
     right = _twips(props.get("right", props.get("end", 0)))
     first = _twips(props.get("firstLine", 0)) - _twips(props.get("hanging", 0))
+    if resolver.numbering_ppr(paragraph) is not None:
+        first = max(0.0, first)  # the number sits in the hanging indent; text starts at the left indent
     usable = max(20.0, width_pt - left - right)
 
     lines = count_lines(text, usable, font, size, bold, first_line_width_pt=max(20.0, usable - first)) if text.strip() else 1
@@ -762,6 +801,52 @@ def _fit(box, room_pt, backgrounds=()):
 # ------------------------------------------------------------------------------------------
 
 
+def _textbox_with_heading(document, heading, resolver):
+    """The (modern) text box whose text contains heading, as a Box without rendered content."""
+    for shape in document.element.body.iter(f"{{{WPS_NS}}}wsp"):
+        txbx = shape.find(f"{{{WPS_NS}}}txbx")
+        if txbx is not None and heading in "".join(t.text or "" for t in txbx.iter(qn("w:t"))):
+            return Box(shape, [], resolver)
+    return None
+
+
+def _shift_anchor_down(shape, delta_pt):
+    anchor = _anchor_of(shape)
+    if anchor is None:
+        return
+    offset = anchor.find(f"{{{WP_NS}}}positionV/{{{WP_NS}}}posOffset")
+    if offset is not None and offset.text:
+        offset.text = str(int(offset.text) + int(round(delta_pt * EMU_PER_PT)))
+
+
+def _fit_notes_page(document, rendered, resolver):
+    """Note & Instructions above When And How To Obtain, on one grey background.
+
+    A longer note grows its box and moves the urgent-care box down; more urgent-care points grow
+    that box. The background grows with them. Past the free space above the signature the font
+    is reduced instead.
+    """
+    note = _box_for(rendered.get("notes"), resolver) or _textbox_with_heading(document, NOTES_HEADING, resolver)
+    when = _box_for(rendered.get("urgent_care"), resolver) or _textbox_with_heading(document, URGENT_HEADING, resolver)
+    backgrounds = find_backgrounds(document, when) if when is not None else []
+    budget = NOTES_PAGE_MAX_GROW_PT
+
+    for box in (note, when):
+        if box is None or not box.content:
+            continue
+        overflow = box.overflow_pt()
+        if overflow <= 0:
+            continue
+        grow = max(0.0, min(overflow + GROW_SLACK_PT, budget))
+        if grow > 0:
+            grow_box(box, grow, backgrounds)
+            budget -= grow
+            if box is note and when is not None:
+                _shift_anchor_down(when.shape, grow)
+        if overflow > grow:
+            _shrink_to_fit(box)
+
+
 def fit_report_boxes(document, rendered, medication_table=None):
     """Fit Diagnosis, Risk factors, Chief complaints and Course into their boxes.
 
@@ -809,3 +894,5 @@ def fit_report_boxes(document, rendered, medication_table=None):
             else:
                 room = PAGE_CONTENT_BOTTOM_PT - course_bottom  # medicines already start a new page
         _fit(course, max(0.0, room), backgrounds)
+
+    _fit_notes_page(document, rendered, resolver)

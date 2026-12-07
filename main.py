@@ -67,6 +67,8 @@ EMPTY_PATIENT_DATA = {
     },
     "Medications": [],
     "MedicationNotes": [],
+    "Notes": [],
+    "UrgentCare": [],
     "cross1": "",
     "cross2": "",
     "cross3": "",
@@ -131,6 +133,8 @@ DISCHARGE_SUMMARY_SCHEMA = {
             },
         },
         "MedicationNotes": {"type": "array", "items": {"type": "string"}},
+        "Notes": {"type": "array", "items": {"type": "string"}},
+        "UrgentCare": {"type": "array", "items": {"type": "string"}},
         "cross1": {"type": "string"},
         "cross2": {"type": "string"},
         "cross3": {"type": "string"},
@@ -156,6 +160,8 @@ DISCHARGE_SUMMARY_SCHEMA = {
         "Examination",
         "Medications",
         "MedicationNotes",
+        "Notes",
+        "UrgentCare",
         "cross1",
         "cross2",
         "cross3",
@@ -179,13 +185,15 @@ Rules:
 1. Copy the source text as written whenever possible.
 2. Do not summarize, expand, or clean up the medical wording.
 3. If a field is absent, use "" for strings and [] for arrays.
-4. Separate Riskfactors and PastHistory even if the source combines them.
-5. Extract every medication you can find.
+4. Separate Riskfactors and PastHistory even if the source combines them. Diagnosis: every line of the DIAGNOSIS field, including "ADVICE : ..." lines written inside it (e.g. "ADVICE : CARDIAC MRI AFTER 1 MONTH"), copied as written; one item per line.
+5. Extract every medication you can find. For each medicine: "dosage" is the strength (e.g. "650 MG"); "freq" is only how often (e.g. "ONCE DAILY", "TWICE DAILY", "SOS"); "time" is when/how it is taken (e.g. "AT 8AM AND 8PM AFTER FOOD", "IF FEVER/PAINS", including "FOR 5 DAYS"). Never repeat the same words in both freq and time. Example: "TAB DOLO 650 MG SOS IF FEVER/PAINS" -> name "DOLO", dosage "650 MG", freq "SOS", time "IF FEVER/PAINS".
 6. Keep medicine forms like TAB, CAP, INJ, SYP, and DROP when present.
 7. cross1-cross4: fill ONLY from the field whose label is "Cross Consultation(s)" / "Cross Consultant(s)" / "Cross Consults" (the label may be split over two lines, e.g. "CROSS" above "CONSULTATION", with the doctor written next to it), copying each doctor exactly as written (one per field). If the document has no such heading, leave all four empty (""). Never use the treating/consultant doctors, referring doctor or signature names for these fields.
 8. Course: one array item per paragraph exactly as the source divides it into paragraphs (usually 2-3). Keep all sentences of a paragraph together in one item, and join lines the PDF wrapped in the middle of a sentence. Do not split a paragraph into separate sentences. Do not include bullet symbols or numbering.
 9. MedicationNotes: instruction lines written directly below the discharge medication list (for example "Continue old diabetic medications as earlier"), copied as written. Use [] if there are none. Do not put follow-up, review or diet advice here.
-10. Output JSON only.
+10. Notes: each point written in the "NOTE" field (follow-up / review instructions), one item per point, joining lines the PDF wrapped in the middle of a point, copied as written. Use [] if there is no NOTE field.
+11. UrgentCare: the numbered points of the "WHEN AND HOW TO OBTAIN URGENT CARE" field, one item per number, without the number, copied as written. Do not include "IF ANY EPISODE OF" or the contact / appointment phone lines. Use [] if the field is absent.
+12. Output JSON only.
 """.strip()
 
 app = Flask(__name__)
@@ -223,6 +231,37 @@ def normalize_nested_fields(source, keys):
     return {key: normalize_string(source.get(key)) for key in keys}
 
 
+def _squash(text):
+    return re.sub(r"\s+", "", text or "").upper()
+
+
+SOS_SPLIT_RE = re.compile(r"^(?P<freq>S\.?O\.?S\.?)\b[\s,:\-]*(?P<rest>.+)$", re.IGNORECASE)
+
+
+def split_frequency_and_time(freq, time_text):
+    """Keep "how often" in the frequency and "when" in the time, without repeating words.
+
+    e.g. "TAB DOLO 650 MG SOS IF FEVER/PAINS" is often read as freq "SOS IF FEVER / PAINS" and
+    time "IF FEVER / PAINS"; it becomes freq "SOS", time "IF FEVER/PAINS".
+    """
+    freq = freq or ""
+    time_text = time_text or ""
+    if freq and time_text and _squash(freq) != _squash(time_text) and _squash(freq).endswith(_squash(time_text)):
+        pattern = r"\s*".join(re.escape(ch) for ch in re.sub(r"\s+", "", time_text)) + r"\s*$"
+        trimmed = re.sub(pattern, "", freq, flags=re.IGNORECASE).strip(" ,;-")
+        if trimmed:
+            freq = trimmed
+
+    sos = SOS_SPLIT_RE.match(freq)
+    if sos and (not time_text or _squash(time_text) in (_squash(sos.group("rest")), _squash(freq))):
+        freq, time_text = sos.group("freq").upper(), sos.group("rest").strip()
+    elif not freq:
+        sos = SOS_SPLIT_RE.match(time_text)
+        if sos:
+            freq, time_text = sos.group("freq").upper(), sos.group("rest").strip()
+    return freq, time_text
+
+
 def normalize_medications(items):
     if not isinstance(items, list):
         return []
@@ -230,12 +269,15 @@ def normalize_medications(items):
     medications = []
     for item in items:
         item = item if isinstance(item, dict) else {}
+        freq, time_text = split_frequency_and_time(
+            normalize_string(item.get("freq")), normalize_string(item.get("time"))
+        )
         medication = {
             "form": normalize_string(item.get("form")).upper(),
             "name": normalize_string(item.get("name")),
             "dosage": normalize_string(item.get("dosage")),
-            "freq": normalize_string(item.get("freq")),
-            "time": normalize_string(item.get("time")),
+            "freq": freq,
+            "time": time_text,
         }
         if any(medication.values()):
             medications.append(medication)
@@ -267,6 +309,8 @@ def normalize_json_data(data):
             "Examination": normalize_nested_fields(data.get("Examination"), ["CVS", "RS", "CNS", "PA"]),
             "Medications": normalize_medications(data.get("Medications")),
             "MedicationNotes": normalize_string_list(data.get("MedicationNotes")),
+            "Notes": normalize_string_list(data.get("Notes")),
+            "UrgentCare": normalize_string_list(data.get("UrgentCare")),
             "cross1": normalize_string(data.get("cross1")),
             "cross2": normalize_string(data.get("cross2")),
             "cross3": normalize_string(data.get("cross3")),
@@ -591,6 +635,135 @@ def apply_cross_consultation_rule(data, pdf_bytes):
     return data
 
 
+# Lines repeated at the top/bottom of every source page; they are not part of any field.
+PAGE_HEADER_RE = re.compile(r"^\s*(page\s+\d+\s+of\s+\d+|patient\s+name\s*:|referred\s+by\s*:)", re.IGNORECASE)
+NOTE_HEADING_RE = re.compile(r"^\s*notes?\s*:\s*(?P<value>.*)$", re.IGNORECASE)
+URGENT_HEADING_RE = re.compile(r"^\s*when\s+and\s+how\b[^:]*:?\s*(?P<value>.*)$", re.IGNORECASE)
+# Parts of the wrapped "WHEN AND HOW / TO OBTAIN / URGENT CARE" label that land in the text.
+URGENT_LABEL_PART_RE = re.compile(r"^\s*(to\s+obtain|urgent\s+care)\b\s*", re.IGNORECASE)
+URGENT_END_RE = re.compile(r"^\s*(please\s+contact|in\s+emergency|for\s+appointments?)\b", re.IGNORECASE)
+NUMBERED_POINT_RE = re.compile(r"^\s*(\d{1,2})\s*[.)]\s*(?P<text>.*)$")
+DIAGNOSIS_HEADING_RE = re.compile(r"^\s*diagnosis\s*:", re.IGNORECASE)
+DIAGNOSIS_END_RE = re.compile(
+    r"^\s*(risk\s+factors?|past\s+history|presenting|chief\s+complaints?|general|course|investigation)\b",
+    re.IGNORECASE,
+)
+ADVICE_LINE_RE = re.compile(r"^\s*advi[cs]e\s*:\s*(?P<value>.+)$", re.IGNORECASE)
+
+
+def _content_lines(pdf_text):
+    return [line.strip() for line in pdf_text.splitlines() if line.strip() and not PAGE_HEADER_RE.match(line)]
+
+
+def find_diagnosis_advice(pdf_text):
+    """ "ADVICE : ..." lines written inside the DIAGNOSIS field, exactly as written."""
+    lines = _content_lines(pdf_text)
+    advice = []
+    in_diagnosis = False
+    for line in lines:
+        if DIAGNOSIS_HEADING_RE.match(line):
+            in_diagnosis = True
+            continue
+        if not in_diagnosis:
+            continue
+        if DIAGNOSIS_END_RE.match(line):
+            break
+        match = ADVICE_LINE_RE.match(line)
+        if match:
+            advice.append(f"ADVICE : {match.group('value').strip()}")
+    return advice
+
+
+def find_note_points(pdf_text):
+    """Points of the "NOTE :" field. A new point starts with a number, or after a line that
+    ends a sentence (")" or ".") when the next line starts with a capital letter."""
+    lines = _content_lines(pdf_text)
+    for index, line in enumerate(lines):
+        heading = NOTE_HEADING_RE.match(line)
+        if not heading:
+            continue
+        points = []
+        chunk = [heading.group("value").strip()] + lines[index + 1:]
+        for raw in chunk:
+            if not raw:
+                continue
+            if URGENT_HEADING_RE.match(raw) or NEXT_FIELD_RE.match(raw):
+                break
+            numbered = NUMBERED_POINT_RE.match(raw)
+            text = numbered.group("text").strip() if numbered else raw
+            starts_point = (
+                not points
+                or numbered is not None
+                or (points[-1].rstrip().endswith((")", ".")) and text[:1].isupper())
+            )
+            if starts_point:
+                points.append(text)
+            else:
+                points[-1] = f"{points[-1]} {text}"
+        return [point.strip() for point in points if point.strip()]
+    return []
+
+
+def find_urgent_care_points(pdf_text):
+    """Numbered points of "WHEN AND HOW TO OBTAIN URGENT CARE", without their numbers."""
+    lines = _content_lines(pdf_text)
+    for index, line in enumerate(lines):
+        heading = URGENT_HEADING_RE.match(line)
+        if not heading:
+            continue
+        points = []
+        for raw in [heading.group("value")] + lines[index + 1:]:
+            text = URGENT_LABEL_PART_RE.sub("", raw or "").strip()
+            if not text:
+                continue
+            if URGENT_END_RE.match(text) or (NEXT_FIELD_RE.match(text) and not NUMBERED_POINT_RE.match(text)):
+                break
+            numbered = NUMBERED_POINT_RE.match(text)
+            if numbered:
+                points.append(numbered.group("text").strip())
+            elif points:
+                points[-1] = f"{points[-1]} {text}"
+            # Text before the first number ("IF ANY EPISODE OF") is the template's fixed intro.
+        return [point for point in points if point]
+    return []
+
+
+def _contains_text(items, text):
+    needle = re.sub(r"[^A-Z0-9]", "", text.upper())
+    return any(needle and needle in re.sub(r"[^A-Z0-9]", "", item.upper()) for item in items)
+
+
+def apply_source_text_rules(data, pdf_bytes):
+    """Fields read directly from the source PDF text, so they never depend on the AI alone.
+
+    Scanned PDFs have no extractable text; then the AI result is kept as is.
+    """
+    try:
+        pdf_text = extract_text_from_pdf(pdf_bytes)
+    except Exception as exc:
+        app.logger.warning("Could not read PDF text for the source checks: %s", exc)
+        return data
+    if not pdf_text.strip():
+        return data
+
+    # ADVICE lines inside the Diagnosis field belong to the Diagnosis box.
+    for advice in find_diagnosis_advice(pdf_text):
+        value = advice.split(":", 1)[1]
+        if _contains_text(data.get("Diagnosis", []), value):
+            continue
+        for key in ("Riskfactors", "PastHistory"):
+            data[key] = [item for item in data.get(key, []) if not _contains_text([item], value)]
+        data.setdefault("Diagnosis", []).append(advice)
+
+    # Note & urgent-care points: the AI's split is kept when it read them; otherwise the source text.
+    if not data.get("Notes"):
+        data["Notes"] = find_note_points(pdf_text)
+    urgent = find_urgent_care_points(pdf_text)
+    if urgent:
+        data["UrgentCare"] = urgent
+    return data
+
+
 def get_json_from_pdf_via_openai(pdf_bytes, filename, max_retries=3, base_delay=2):
     try:
         return request_openai_json(
@@ -796,7 +969,8 @@ def get_json_from_pdf(pdf_bytes, filename):
     else:
         data = get_json_from_pdf_via_openai(pdf_bytes, filename)
     # Same rule for every provider: cross consultants only when the source has that heading.
-    return apply_cross_consultation_rule(data, pdf_bytes)
+    data = apply_cross_consultation_rule(data, pdf_bytes)
+    return apply_source_text_rules(data, pdf_bytes)
 
 
 def format_multiline_field(content):
@@ -825,7 +999,8 @@ def format_display_date(value):
 
 
 def get_max_medications(template_type):
-    return 20 if template_type == "custom" else 10
+    # Same as the number of medicine rows in the templates (custom: 19, default: 12).
+    return 19 if template_type == "custom" else 12
 
 
 COURSE_MARKER = "@@COURSE_BLOCK@@"
@@ -1175,6 +1350,114 @@ def render_medication_note(document, note_lines):
     table.append(row)
 
 
+NOTES_HEADING_TEXT = "Note & Instructions"
+URGENT_HEADING_TEXT = "When And How To Obtain"
+URGENT_INTRO_TEXT = "IF ANY EPISODE OF"
+
+
+def _text_boxes_with(document, heading):
+    """Every copy (modern text box + legacy fallback) of the text box containing heading."""
+    boxes = []
+    for txbx in document.element.body.iter(qn("w:txbxContent")):
+        paragraphs = list(txbx.iterchildren(qn("w:p")))
+        if any(heading in _paragraph_text(p) for p in paragraphs):
+            boxes.append(txbx)
+    return boxes
+
+
+def _set_paragraph_text(paragraph, text):
+    """Replace a paragraph's runs with one run carrying the first run's formatting."""
+    runs = list(paragraph.iterchildren(qn("w:r")))
+    run_props = None
+    for run in runs:
+        if (_paragraph_text(run) or "").strip():
+            found = run.find(qn("w:rPr"))
+            run_props = deepcopy(found) if found is not None else None
+            break
+    for child in list(paragraph):
+        if child.tag != qn("w:pPr"):
+            paragraph.remove(child)
+    paragraph.append(_make_text_run(text, run_props))
+
+
+def render_notes_box(document, notes):
+    """Write the source's Note points (one paragraph each) into "Note & Instructions".
+
+    Without notes the template's own note is kept. Returns the new paragraphs per box copy.
+    """
+    notes = [note.strip() for note in (notes or []) if note.strip()]
+    groups = []
+    if not notes:
+        return groups
+    for txbx in _text_boxes_with(document, NOTES_HEADING_TEXT):
+        paragraphs = list(txbx.iterchildren(qn("w:p")))
+        heading_index = next(i for i, p in enumerate(paragraphs) if NOTES_HEADING_TEXT in _paragraph_text(p))
+        body = [p for p in paragraphs[heading_index + 1:] if _paragraph_text(p).strip()]
+        if not body:
+            continue
+        prototype = body[0]
+        anchor = paragraphs[heading_index]
+        created = []
+        for note in notes:
+            paragraph = deepcopy(prototype)
+            _set_paragraph_text(paragraph, note.upper())
+            anchor.addnext(paragraph)
+            anchor = paragraph
+            created.append(paragraph)
+        for old in body:
+            txbx.remove(old)
+        groups.append(created)
+    return groups
+
+
+def render_urgent_care_box(document, points):
+    """Write the source's numbered urgent-care points into "When And How To Obtain".
+
+    The template's numbered list is shortened or extended to the source's number of points
+    (Word numbers them automatically). Without points the template's list is kept.
+    """
+    points = [NUMBERED_POINT_RE.sub(r"\g<text>", point).strip(" .") for point in (points or [])]
+    points = [point for point in points if point]
+    groups = []
+    if not points:
+        return groups
+    for txbx in _text_boxes_with(document, URGENT_HEADING_TEXT):
+        numbered = [
+            p for p in txbx.iterchildren(qn("w:p"))
+            if p.find(qn("w:pPr")) is not None and p.find(qn("w:pPr")).find(qn("w:numPr")) is not None
+        ]
+        if not numbered:
+            continue
+        prototype = numbered[0]
+        anchor = numbered[-1]
+        created = []
+        for point in points:
+            paragraph = deepcopy(prototype)
+            _set_paragraph_text(paragraph, point.upper())
+            anchor.addnext(paragraph)
+            anchor = paragraph
+            created.append(paragraph)
+        for old in numbered:
+            txbx.remove(old)
+        groups.append(created)
+    return groups
+
+
+def left_align_medication_times(document):
+    """The template right-aligns the "time of the medicine" cells; align them like the others."""
+    table = _find_medication_table(document)
+    if table is None:
+        return
+    for row in list(table.iterchildren(qn("w:tr")))[1:]:
+        cells = row.findall(qn("w:tc"))
+        if len(cells) < 2:
+            continue
+        for paragraph in cells[-1].iterchildren(qn("w:p")):
+            for jc in paragraph.iter(qn("w:jc")):
+                if jc.get(qn("w:val")) in ("right", "end", "center"):
+                    jc.set(qn("w:val"), "left")
+
+
 def _is_blank_paragraph(element):
     if element.tag != qn("w:p"):
         return False
@@ -1185,6 +1468,23 @@ def _is_blank_paragraph(element):
     if element.find(f".//{{{MC_NS}}}AlternateContent") is not None:
         return False
     return not _paragraph_text(element).strip()
+
+
+def remove_trailing_blank_paragraphs(document):
+    """Drop empty lines at the very end of the report.
+
+    Some templates have many empty lines after the signature; they spill onto an extra, blank
+    last page (carrying only the footer). Framed paragraphs (the pinned website text) stay.
+    """
+    body = document.element.body
+    for element in reversed(list(body)):
+        if element.tag == qn("w:sectPr"):
+            continue
+        if element.tag == qn("w:p") and element.find(f".//{qn('w:framePr')}") is not None:
+            continue
+        if not _is_blank_paragraph(element):
+            break
+        body.remove(element)
 
 
 WRAP_TAGS = ("wrapSquare", "wrapTopAndBottom", "wrapTight", "wrapThrough", "wrapNone")
@@ -1690,6 +1990,8 @@ def edited_data_from_form(form, template_type):
         "Examination": {key: normalize_string(form.get(key)) for key in ("CVS", "RS", "CNS", "PA")},
         "Medications": [],
         "MedicationNotes": parse_multiline(form.get("MedicationNotes")),
+        "Notes": parse_multiline(form.get("Notes")),
+        "UrgentCare": parse_multiline(form.get("UrgentCare")),
         "cross1": normalize_string(form.get("cross1")),
         "cross2": normalize_string(form.get("cross2")),
         "cross3": normalize_string(form.get("cross3")),
@@ -1748,10 +2050,14 @@ def build_report_docx(edited_data, selected_doctor, template_type, posted_templa
             indent=LIST_BOX_INDENT,
         ),
     }
+    rendered["notes"] = render_notes_box(doc.docx, edited_data.get("Notes", []))
+    rendered["urgent_care"] = render_urgent_care_box(doc.docx, edited_data.get("UrgentCare", []))
     arrange_cross_consultation_box(doc.docx, any(edited_data.get(f"cross{index}") for index in range(1, 5)))
     remove_empty_medication_rows(doc.docx)
+    left_align_medication_times(doc.docx)
     render_medication_note(doc.docx, edited_data.get("MedicationNotes", []))
     start_notes_on_new_page(doc.docx)
+    remove_trailing_blank_paragraphs(doc.docx)
     normalize_layout_for_all_renderers(doc.docx)
     fit_report_boxes(doc.docx, rendered, medication_table=_find_medication_table(doc.docx))
 
